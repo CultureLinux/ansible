@@ -1,0 +1,88 @@
+---
+# Inventaire des versions réellement déployées : java, php, mysql/mariadb, nginx, node (nvm inclus), kernel (+ OS).
+# Lecture seule sur les serveurs. Un fichier JSON par hôte est déposé côté contrôleur Ansible.
+#
+#   ansible-playbook -i inventory ansible/collect_versions.yml -f 20
+#   ansible-playbook -i inventory ansible/collect_versions.yml -l web01 -e collect_no_updates=true
+#
+# Variables utiles :
+#   inventory_out_dir   répertoire de sortie (défaut ../var/inventory, HORS webroot)
+#   collect_max_depth   profondeur du scan de fichiers (défaut 7)
+#   collect_extra_roots liste de racines supplémentaires à scanner (ex: ['/applis'])
+#   collect_no_updates  true = ne pas interroger apt/dnf pour les MAJ en attente
+#   collect_only        liste de types à collecter (java, php, mariadb, nginx, node, kernel) ; vide = tous. L'OS est toujours collecté.
+#                       ex : -e '{"collect_only":["php","nginx","mariadb"]}'
+- name: Collecte des versions logicielles
+  hosts: "{{ target | default('all') }}"
+  gather_facts: false
+  ignore_unreachable: true
+  vars:
+    inventory_out_dir: "{{ playbook_dir }}/../var/inventory"
+    collect_max_depth: 7
+    collect_extra_roots: []
+    collect_no_updates: false
+    collect_only: []
+    collect_args: >-
+      --max-depth {{ collect_max_depth }}
+      {% for r in collect_extra_roots %}--extra-root {{ r | quote }} {% endfor %}
+      {{ ('--only ' ~ (collect_only | join(',') | quote)) if collect_only | length > 0 else '' }}
+      {{ '--no-updates' if collect_no_updates | bool else '' }}
+
+  pre_tasks:
+    - name: Créer le répertoire de sortie (contrôleur)
+      ansible.builtin.file:
+        path: "{{ inventory_out_dir }}"
+        state: directory
+        mode: "0750"
+      delegate_to: localhost
+      run_once: true
+
+  tasks:
+    - name: Collecte + écriture du JSON
+      block:
+        - name: Lancer le collecteur (lecture seule)
+          ansible.builtin.script:
+            cmd: "collect_versions.py {{ collect_args | trim }}"
+            executable: "{{ ansible_python_interpreter | default('python3') }}"
+          register: collect
+          changed_when: false
+
+        - name: Valider le JSON retourné
+          ansible.builtin.set_fact:
+            # stderr peut être fusionné dans stdout (pty SSH) : on isole la ligne JSON
+            inv_doc: "{{ (collect.stdout_lines | select('match', '^\\s*\\{') | list | last) | from_json }}"
+
+        - name: Écrire <hôte>.json côté contrôleur
+          ansible.builtin.copy:
+            content: >-
+              {{ inv_doc
+                 | combine({'inventory_hostname': inventory_hostname,
+                            'ansible_host': ansible_host | default(inventory_hostname),
+                            'ansible_groups': group_names})
+                 | to_nice_json }}
+            dest: "{{ inventory_out_dir }}/{{ inventory_hostname }}.json"
+            mode: "0640"
+          delegate_to: localhost
+          become: false
+
+      rescue:
+        - name: Tracer l'échec de collecte (<hôte>.error.json)
+          ansible.builtin.copy:
+            content: >-
+              {{ {'inventory_hostname': inventory_hostname,
+                  'error': (collect.stderr | default(ansible_failed_result.msg | default('inconnu')))[:2000],
+                  'stdout_head': (collect.stdout | default(''))[:500],
+                  'rc': collect.rc | default(none)}
+                 | to_nice_json }}
+            dest: "{{ inventory_out_dir }}/{{ inventory_hostname }}.error.json"
+            mode: "0640"
+          delegate_to: localhost
+          become: false
+
+  post_tasks:
+    - name: Récapitulatif
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} : {{ inv_doc.components | default([]) | length }} composants,
+          {{ inv_doc.pending_updates.count_security | default('?') }} MAJ sécurité en attente
+      when: inv_doc is defined
